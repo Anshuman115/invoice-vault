@@ -1,0 +1,76 @@
+name: release
+
+# A tag such as v1.1.0 on main builds the signed APKs and publishes them as
+# invoice-vault-arm64.apk and invoice-vault-arm32.apk.
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Check that the tag matches pubspec.yaml
+        run: |
+          version=$(sed -n 's/^version: \([^+]*\)+.*/\1/p' pubspec.yaml)
+          if [ "v$version" != "$GITHUB_REF_NAME" ]; then
+            echo "::error::pubspec.yaml says $version, the tag says $GITHUB_REF_NAME"
+            exit 1
+          fi
+
+      # Every release must carry the same key, or phones refuse the update.
+      - name: Restore the signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+        run: |
+          if [ -z "$KEYSTORE_BASE64" ] || [ -z "$KEYSTORE_PASSWORD" ]; then
+            echo "::error::Set ANDROID_KEYSTORE_BASE64 and ANDROID_KEYSTORE_PASSWORD in the repository secrets"
+            exit 1
+          fi
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release.keystore"
+          printf '%s\n' \
+            "storeFile=$RUNNER_TEMP/release.keystore" \
+            "storePassword=$KEYSTORE_PASSWORD" \
+            "keyPassword=$KEYSTORE_PASSWORD" \
+            "keyAlias=invoice-vault" > android/key.properties
+
+      - name: Set up JDK
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Flutter
+        uses: subosito/flutter-action@1a449444c387b1966244ae4d4f8c696479add0b2 # v2.23.0
+        with:
+          channel: stable
+          flutter-version: 3.32.8
+          cache: true
+
+      - name: Resolve dependencies
+        run: flutter pub get --enforce-lockfile
+
+      - name: Test
+        run: flutter test
+
+      - name: Build
+        run: |
+          flutter build apk --release --split-per-abi --target-platform android-arm64,android-arm
+          mkdir dist
+          cp build/app/outputs/flutter-apk/app-arm64-v8a-release.apk dist/invoice-vault-arm64.apk
+          cp build/app/outputs/flutter-apk/app-armeabi-v7a-release.apk dist/invoice-vault-arm32.apk
+          cd dist
+          for apk in *.apk; do sha256sum "$apk" > "$apk.sha256"; done
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --title "$GITHUB_REF_NAME" --generate-notes
